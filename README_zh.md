@@ -22,7 +22,7 @@
 
 当前维护的教程路径是 **Windows x64、使用 Python 3 的 Maya、Maya 自带的 PySide，以及 WebView2 Runtime**。Maya 2022–2024 对应 PySide2，2025–2026 对应 PySide6。这些是代码适配路径，不代表每个版本都已完成交互验收，具体见[验证记录](docs/VALIDATION.md)。
 
-使用 [vx](https://github.com/loonghao/vx) 管理 Node.js、uv 和 just。本示例将 `auroraview` 与 `qtpy` 安装到项目内目录，复用 Maya 自带的 Qt，不另装一套 PySide。
+使用 [vx](https://github.com/vx-org/vx) 管理 Node.js、uv 和 just。本示例将 `auroraview` 与 `qtpy` 安装到项目内目录，复用 Maya 自带的 Qt，不另装一套 PySide。
 
 ## 1. 构建前端
 
