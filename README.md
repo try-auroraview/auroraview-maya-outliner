@@ -28,7 +28,7 @@ This is the original **Maya Outliner Example**, moved from Long Hao's repository
 
 The maintained tutorial path is **Windows x64, Maya with Python 3, its bundled PySide binding, and WebView2 Runtime**. Maya 2022–2024 use PySide2; Maya 2025–2026 use PySide6. These are code paths, not a claim of interactive acceptance for every version. See [validation](docs/VALIDATION.md).
 
-Use [vx](https://github.com/loonghao/vx) for Node.js, uv and just. The demo installs `auroraview` and `qtpy` into a local directory; it uses Maya's Qt binding rather than installing another one.
+Use [vx](https://github.com/vx-org/vx) for Node.js, uv and just. The demo installs `auroraview` and `qtpy` into a local directory; it uses Maya's Qt binding rather than installing another one.
 
 ## 1. Build the frontend
 
