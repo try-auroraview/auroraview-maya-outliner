@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.7](https://github.com/try-auroraview/auroraview-maya-outliner/compare/maya-outliner-v0.1.6...maya-outliner-v0.1.7) (2026-12-20)
+
+
+### Features
+
+* add native docking and shared Maya tool lifecycle ([10150b8](https://github.com/try-auroraview/auroraview-maya-outliner/commit/10150b8cc64ec5c20ea3a3c31845faa394641e12))
+
+
+### Documentation
+
+* **readme:** update vx org link in EN and ZH READMEs ([#57](https://github.com/try-auroraview/auroraview-maya-outliner/issues/57)) ([fd3015f](https://github.com/try-auroraview/auroraview-maya-outliner/commit/fd3015f1cf6bce55f46c745bdfcf89b600188922))
+
 ## [0.1.6](https://github.com/try-auroraview/auroraview-maya-outliner/compare/maya-outliner-v0.1.5...maya-outliner-v0.1.6) (2026-12-15)
 
 
