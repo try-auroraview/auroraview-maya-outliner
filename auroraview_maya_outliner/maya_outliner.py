@@ -105,8 +105,8 @@ class MayaOutliner:
         self._scene_timer = QTimer(self.dialog)
         self._scene_timer.setSingleShot(True)
         self._scene_timer.setInterval(50)
-        self._scene_timer.timeout.connect(self.send_scene_update)
-        self._callbacks = MayaCallbacks(om, self.send_selection_changed, self._schedule_scene_update)
+        self._scene_timer.timeout.connect(self._flush_scene_update)
+        self._callbacks = MayaCallbacks(om, self.send_selection_changed, self._schedule_scene_update, self.api._cmds)
         self._callbacks.start()
         try:
             if index:
@@ -174,16 +174,31 @@ class MayaOutliner:
         return {"ok": True, "width": self.dialog.width(), "height": self.dialog.height()}
 
     def _schedule_scene_update(self, *_args):
+        self._pending_refresh = True
         if not self._closing and self._scene_timer and not self._scene_timer.isActive():
             self._scene_timer.start()
 
+    def _flush_scene_update(self):
+        self._pending_refresh = False
+        self.send_scene_update()
+
     def send_scene_update(self):
         if self.webview and not self._closing:
-            self.webview.emit("scene_updated", {"nodes": self.api.get_scene_hierarchy()})
+            if not self.api.is_scene_ready():
+                # Maya is still switching scenes; coalesce into one retry.
+                self._schedule_scene_update()
+                return
+            try:
+                hierarchy = self.api.get_scene_hierarchy()
+            except RuntimeError:
+                # A node vanished between validation and traversal; retry once settled.
+                self._schedule_scene_update()
+                return
+            self.webview.emit("scene_updated", {"nodes": hierarchy})
             self.send_selection_changed()
 
     def send_selection_changed(self, *_args):
-        if self.webview and not self._closing:
+        if self.webview and not self._closing and self.api.is_scene_ready():
             nodes = self.api.get_selection()
             self.webview.emit("selection_changed", {"nodes": nodes, "node": nodes[-1] if nodes else None})
 

@@ -3,6 +3,17 @@
 import threading
 
 
+def _scene_ready(commands):
+    """Return False while Maya exposes a transient invalid DAG root."""
+    if commands is None:
+        return True
+    try:
+        roots = commands.ls(assemblies=True, long=True) or []
+    except Exception:
+        return False
+    return all(path and path.strip("|") for path in roots)
+
+
 class SceneAPI:
     """The only Maya commands exposed to the frontend. DAG paths are identities."""
 
@@ -31,16 +42,27 @@ class SceneAPI:
         self._check_thread()
         return self._cmds.ls(selection=True, long=True, objectsOnly=True) or []
 
+    def is_scene_ready(self):
+        """Return False while a scene switch exposes transient invalid DAG roots."""
+        self._check_thread()
+        return _scene_ready(self._cmds)
+
     def get_scene_hierarchy(self):
         self._check_thread()
+        if not self.is_scene_ready():
+            raise RuntimeError("Maya scene hierarchy is not settled yet.")
+        roots = self._cmds.ls(assemblies=True, long=True) or []
         selected = set(self.get_selection())
 
         def node(path, parent=None):
-            children = self._cmds.listRelatives(path, children=True, fullPath=True) or []
-            kind = self._cmds.nodeType(path)
-            visible = True
-            if self._cmds.attributeQuery("visibility", node=path, exists=True):
-                visible = bool(self._cmds.getAttr(path + ".visibility"))
+            try:
+                children = self._cmds.listRelatives(path, children=True, fullPath=True) or []
+                kind = self._cmds.nodeType(path)
+                visible = True
+                if self._cmds.attributeQuery("visibility", node=path, exists=True):
+                    visible = bool(self._cmds.getAttr(path + ".visibility"))
+            except Exception as error:
+                raise RuntimeError("Maya scene node is no longer valid: {}".format(path)) from error
             return {
                 "name": path.rsplit("|", 1)[-1], "path": path, "parent": parent,
                 "type": "group" if kind == "transform" and not children else kind,
@@ -48,7 +70,7 @@ class SceneAPI:
                 "children": [node(child, path) for child in children],
             }
 
-        return [node(path) for path in (self._cmds.ls(assemblies=True, long=True) or [])]
+        return [node(path) for path in roots]
 
     def select_node(self, node_name):
         return self.select_multiple_nodes([node_name])
@@ -112,24 +134,54 @@ class SceneAPI:
 class MayaCallbacks:
     """Register once; remove every callback on close or partial setup failure."""
 
-    def __init__(self, api, on_selection, on_scene):
+    _BEFORE_LOAD_MESSAGES = ("kBeforeNew", "kBeforeOpen", "kBeforeFileRead")
+    _SCENE_READY_EVENTS = ("SceneOpened", "NewSceneOpened")
+
+    def __init__(self, api, on_selection, on_scene, commands=None):
         self._api = api
+        self._cmds = commands
         self._on_selection = on_selection
         self._on_scene = on_scene
         self.ids = []
+        self._loading = False
+
+    def _begin_load(self, *_args):
+        self._loading = True
+
+    def _end_load(self, *_args):
+        self._loading = False
+
+    def _safe_on_scene(self, *args):
+        # Scene teardown fires DG/DAG callbacks while the DAG is partially rebuilt;
+        # querying it there can crash Maya, so defer until the load completes.
+        if self._loading or not _scene_ready(self._cmds):
+            return
+        self._on_scene(*args)
 
     def start(self):
         if self.ids:
             return
         try:
-            events = set(self._api.MEventMessage.getEventNames())
+            if hasattr(self._api, "MSceneMessage") and hasattr(self._api, "MEventMessage"):
+                scene_message = self._api.MSceneMessage
+                for name in self._BEFORE_LOAD_MESSAGES:
+                    if hasattr(scene_message, name):
+                        self.ids.append(
+                            scene_message.addCallback(getattr(scene_message, name), self._begin_load)
+                        )
+                events = set(self._api.MEventMessage.getEventNames())
+                for name in self._SCENE_READY_EVENTS:
+                    if name in events:
+                        self.ids.append(self._api.MEventMessage.addEventCallback(name, self._end_load))
+            else:
+                events = set(self._api.MEventMessage.getEventNames())
             self.ids.append(self._api.MEventMessage.addEventCallback("SelectionChanged", self._on_selection))
             for name in ("SceneOpened", "NewSceneOpened", "DagObjectCreated", "Undo", "Redo", "NameChanged"):
                 if name in events:
-                    self.ids.append(self._api.MEventMessage.addEventCallback(name, self._on_scene))
-            self.ids.append(self._api.MDGMessage.addNodeAddedCallback(self._on_scene, "dependNode"))
-            self.ids.append(self._api.MDGMessage.addNodeRemovedCallback(self._on_scene, "dependNode"))
-            self.ids.append(self._api.MDagMessage.addAllDagChangesCallback(self._on_scene))
+                    self.ids.append(self._api.MEventMessage.addEventCallback(name, self._safe_on_scene))
+            self.ids.append(self._api.MDGMessage.addNodeAddedCallback(self._safe_on_scene, "dependNode"))
+            self.ids.append(self._api.MDGMessage.addNodeRemovedCallback(self._safe_on_scene, "dependNode"))
+            self.ids.append(self._api.MDagMessage.addAllDagChangesCallback(self._safe_on_scene))
         except Exception:
             self.close()
             raise
