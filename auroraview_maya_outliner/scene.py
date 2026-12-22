@@ -3,13 +3,17 @@
 import threading
 
 
+class StaleSceneNodeError(RuntimeError):
+    """A DAG node became invalid while the hierarchy was being read."""
+
+
 def _scene_ready(commands):
     """Return False while Maya exposes a transient invalid DAG root."""
     if commands is None:
         return True
     try:
         roots = commands.ls(assemblies=True, long=True) or []
-    except Exception:
+    except (RuntimeError, TypeError, ValueError):
         return False
     return all(path and path.strip("|") for path in roots)
 
@@ -61,8 +65,8 @@ class SceneAPI:
                 visible = True
                 if self._cmds.attributeQuery("visibility", node=path, exists=True):
                     visible = bool(self._cmds.getAttr(path + ".visibility"))
-            except Exception as error:
-                raise RuntimeError("Maya scene node is no longer valid: {}".format(path)) from error
+            except (RuntimeError, TypeError, ValueError) as error:
+                raise StaleSceneNodeError("Maya scene node is no longer valid: {}".format(path)) from error
             return {
                 "name": path.rsplit("|", 1)[-1], "path": path, "parent": parent,
                 "type": "group" if kind == "transform" and not children else kind,
@@ -134,47 +138,67 @@ class SceneAPI:
 class MayaCallbacks:
     """Register once; remove every callback on close or partial setup failure."""
 
-    _BEFORE_LOAD_MESSAGES = ("kBeforeNew", "kBeforeOpen", "kBeforeFileRead")
-    _SCENE_READY_EVENTS = ("SceneOpened", "NewSceneOpened")
+    # Maya wraps every file read in a before/after pair (new, open, import or
+    # reference), so the pair is the load boundary even when SceneOpened never fires.
+    _BEFORE_LOAD_MESSAGES = ("kBeforeNew", "kBeforeOpen", "kBeforeImport", "kBeforeReference")
+    _AFTER_LOAD_MESSAGES = ("kAfterNew", "kAfterOpen", "kAfterImport", "kAfterReference")
+    _MAX_LOAD_DEPTH = 8
+    _MAX_PENDING_RETRIES = 20
 
-    def __init__(self, api, on_selection, on_scene, commands=None):
+    def __init__(self, api, on_selection, on_scene, commands=None, is_scene_ready=None):
         self._api = api
         self._cmds = commands
+        self._is_scene_ready = is_scene_ready
         self._on_selection = on_selection
         self._on_scene = on_scene
         self.ids = []
-        self._loading = False
+        self._load_depth = 0
+        self._pending_refresh = 0
 
     def _begin_load(self, *_args):
-        self._loading = True
+        if self._load_depth < self._MAX_LOAD_DEPTH:
+            self._load_depth += 1
 
     def _end_load(self, *_args):
-        self._loading = False
+        self._load_depth = max(0, self._load_depth - 1)
+        if self._load_depth:
+            return
+        ready = self._is_scene_ready() if self._is_scene_ready is not None else _scene_ready(self._cmds)
+        if not ready:
+            self._pending_refresh = max(self._pending_refresh, 1)
+            return
+        # Always schedule one refresh when the load completes, even if no
+        # intermediate DG/DAG callback asked for one.
+        self._pending_refresh = 0
+        self._on_scene()
 
     def _safe_on_scene(self, *args):
         # Scene teardown fires DG/DAG callbacks while the DAG is partially rebuilt;
-        # querying it there can crash Maya, so defer until the load completes.
-        if self._loading or not _scene_ready(self._cmds):
+        # querying it there can crash Maya, so defer a bounded refresh.
+        ready = self._is_scene_ready() if self._is_scene_ready is not None else _scene_ready(self._cmds)
+        if self._load_depth or not ready:
+            if self._pending_refresh < self._MAX_PENDING_RETRIES:
+                self._pending_refresh += 1
             return
+        self._pending_refresh = 0
         self._on_scene(*args)
 
     def start(self):
         if self.ids:
             return
         try:
-            if hasattr(self._api, "MSceneMessage") and hasattr(self._api, "MEventMessage"):
-                scene_message = self._api.MSceneMessage
-                for name in self._BEFORE_LOAD_MESSAGES:
+            events = set(self._api.MEventMessage.getEventNames())
+            scene_message = getattr(self._api, "MSceneMessage", None)
+            if scene_message is not None:
+                # Nested file reads can begin before an outer open completes.
+                for name, callback in (
+                    [(name, self._begin_load) for name in self._BEFORE_LOAD_MESSAGES]
+                    + [(name, self._end_load) for name in self._AFTER_LOAD_MESSAGES]
+                ):
                     if hasattr(scene_message, name):
                         self.ids.append(
-                            scene_message.addCallback(getattr(scene_message, name), self._begin_load)
+                            scene_message.addCallback(getattr(scene_message, name), callback)
                         )
-                events = set(self._api.MEventMessage.getEventNames())
-                for name in self._SCENE_READY_EVENTS:
-                    if name in events:
-                        self.ids.append(self._api.MEventMessage.addEventCallback(name, self._end_load))
-            else:
-                events = set(self._api.MEventMessage.getEventNames())
             self.ids.append(self._api.MEventMessage.addEventCallback("SelectionChanged", self._on_selection))
             for name in ("SceneOpened", "NewSceneOpened", "DagObjectCreated", "Undo", "Redo", "NameChanged"):
                 if name in events:
