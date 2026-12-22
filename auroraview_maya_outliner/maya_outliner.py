@@ -43,6 +43,7 @@ class MayaOutliner:
         self._callbacks = None
         self._cleanup_pending = None
         self._closing = False
+        self._retry_count = 0
         self.api = api if api is not None else SceneAPI(on_change=self._schedule_scene_update)
 
     def run(self, url=None, use_local=False, tools=None):
@@ -193,7 +194,7 @@ class MayaOutliner:
         self.send_scene_update()
 
     def _retry_scene_update(self):
-        if getattr(self, "_retry_count", 0) >= self._MAX_REFRESH_RETRIES:
+        if self._retry_count >= self._MAX_REFRESH_RETRIES:
             return
         self._retry_count += 1
         if not self._closing and self._scene_timer and not self._scene_timer.isActive():

@@ -57,7 +57,7 @@ class FakeOpenMaya:
             addNodeRemovedCallback=lambda cb, _node_type: self._register(cb),
         )
         self.MDagMessage = SimpleNamespace(addAllDagChangesCallback=self._register)
-        self.MSceneMessage = SimpleNamespace(
+        scene_message = SimpleNamespace(
             kBeforeNew="kBeforeNew",
             kBeforeOpen="kBeforeOpen",
             kBeforeImport="kBeforeImport",
@@ -68,7 +68,15 @@ class FakeOpenMaya:
             kAfterReference="kAfterReference",
             addCallback=lambda message, cb: self._register(cb, message),
         )
+        self.MSceneMessage = scene_message
         self.MMessage = SimpleNamespace(removeCallback=self._remove)
+
+    def assert_subscribed(self, *tags):
+        for tag in tags:
+            assert tag in self.callbacks_by_tag(), "Message is not subscribed: {}".format(tag)
+
+    def callbacks_by_tag(self):
+        return {tag for _cb, tag in self.callbacks.values() if tag is not None}
 
     def _register_event(self, name, callback):
         return self._register(callback, name)
@@ -125,11 +133,9 @@ class FakeTimer:
 
 
 def make_outliner(commands, timer=None):
-    outliner = object.__new__(MayaOutliner)
+    outliner = MayaOutliner(api=SceneAPI(commands))
     outliner._closing = False
-    outliner._retry_count = 0
     outliner._singleton_key = "scene-switch-test"
-    outliner.api = SceneAPI(commands)
     outliner._scene_timer = timer or FakeTimer()
     outliner.dialog = object()
     emitted = []
@@ -169,37 +175,34 @@ def test_scene_open_callbacks_are_deferred_until_scene_is_ready(fake_maya):
     on_scene = Mock()
     callbacks = MayaCallbacks(om, Mock(), on_scene, api._cmds)
     callbacks.start()
+    om.assert_subscribed("kBeforeOpen", "kAfterOpen", "SceneOpened")
 
     # A file open begins, and Maya fires DG/DAG callbacks while the DAG is broken.
     om.fire("kBeforeOpen", scene_ready=False)
-    om.fire("kAfterOpen", scene_ready=False)
+    om.fire("DagObjectCreated", scene_ready=False)
     assert on_scene.call_count == 0
     assert commands.list_relatives_calls == 0
 
     # Once the new scene is readable, the deferred update is scheduled once.
-    om.fire("SceneOpened", scene_ready=True)
+    om.fire("kAfterOpen", scene_ready=True)
     assert on_scene.call_count == 1
     callbacks.close()
 
 
-def test_import_without_scene_opened_unlocks_and_refreshes(fake_maya):
+def test_reference_without_scene_opened_unlocks_and_refreshes(fake_maya):
     commands, om, api = fake_maya
     on_scene = Mock()
     callbacks = MayaCallbacks(om, Mock(), on_scene, api._cmds)
     callbacks.start()
+    om.assert_subscribed("kBeforeReference", "kAfterReference", "DagObjectCreated")
 
-    # Maya wraps imports in kBeforeImport/kAfterImport (with kBeforeFileRead
-    # nested inside), but never emits SceneOpened.
-    om.fire("kBeforeImport", scene_ready=False)
-    om.fire("kBeforeFileRead", scene_ready=False)
-    om.fire("kAfterFileRead", scene_ready=False)
+    # A referenced file read has no SceneOpened event; the matching after
+    # message alone must unlock and schedule one refresh.
+    om.fire("kBeforeReference", scene_ready=False)
     assert on_scene.call_count == 0
+    assert commands.list_relatives_calls == 0
 
-    om.fire("kAfterImport", scene_ready=False)
-    assert on_scene.call_count == 0
-
-    # Once the DAG settles, the next event flushes the deferred refresh.
-    om.fire("DagObjectCreated", scene_ready=True)
+    om.fire("kAfterReference", scene_ready=True)
     assert on_scene.call_count == 1
     callbacks.close()
 
@@ -209,10 +212,11 @@ def test_nested_file_read_requires_matching_outer_end_event(fake_maya):
     on_scene = Mock()
     callbacks = MayaCallbacks(om, Mock(), on_scene, api._cmds)
     callbacks.start()
+    om.assert_subscribed("kBeforeOpen", "kBeforeReference", "kAfterReference", "kAfterOpen")
 
     om.fire("kBeforeOpen", scene_ready=False)
-    om.fire("kBeforeFileRead", scene_ready=False)
-    om.fire("kAfterFileRead", scene_ready=True)
+    om.fire("kBeforeReference", scene_ready=False)
+    om.fire("kAfterReference", scene_ready=True)
     assert on_scene.call_count == 0
 
     om.fire("kAfterOpen", scene_ready=True)
@@ -225,13 +229,15 @@ def test_transient_dag_during_scene_opened_still_schedules_refresh(fake_maya):
     on_scene = Mock()
     callbacks = MayaCallbacks(om, Mock(), on_scene, api._cmds)
     callbacks.start()
+    om.assert_subscribed("kBeforeOpen", "kAfterOpen")
 
     om.fire("kBeforeOpen", scene_ready=False)
     om.fire("SceneOpened", scene_ready=False)
     assert on_scene.call_count == 0
 
-    # When the open finishes and the DAG settles, the deferred refresh runs.
-    om.fire("kAfterOpen", scene_ready=True)
+    # When the open finishes with a transient invalid DAG, the deferred timer
+    # is still started so the outliner cannot stay stuck on the old scene.
+    om.fire("kAfterOpen", scene_ready=False)
     assert on_scene.call_count == 1
     callbacks.close()
 
@@ -271,18 +277,25 @@ def test_deferred_update_coalesces_reentrant_callbacks(fake_maya):
     outliner, emitted = make_outliner(commands)
     outliner._callbacks = make_callbacks(om, outliner, api)
     outliner._callbacks.start()
+    om.assert_subscribed("kBeforeOpen", "kAfterOpen", "DagObjectCreated")
 
     om.fire("kBeforeOpen", scene_ready=False)
     for _ in range(5):
-        om.fire("kAfterOpen", scene_ready=False)
+        om.fire("DagObjectCreated", scene_ready=False)
     assert outliner._scene_timer.starts == 0
+    assert emitted == []
+
+    # The outer load end starts the single-shot timer even while the DAG is invalid.
+    om.fire("kAfterOpen", scene_ready=False)
+    assert outliner._scene_timer.starts == 1
+    assert outliner._scene_timer.active is True
     assert emitted == []
 
     # Timer fires while Maya is still switching: no invalid-node query, one retry.
     outliner._scene_timer.active = False
     outliner._flush_scene_update()
     assert commands.list_relatives_calls == 0
-    assert outliner._scene_timer.starts == 1
+    assert outliner._scene_timer.starts == 2
     assert emitted == []
 
     # Final retry runs after the scene is settled and coalesces all prior changes.
@@ -292,6 +305,36 @@ def test_deferred_update_coalesces_reentrant_callbacks(fake_maya):
     assert [name for name, _ in emitted] == ["scene_updated", "selection_changed"]
     assert emitted[0][1]["nodes"][0]["path"] == "|persp"
     outliner._dispose()
+
+
+def test_invalid_dag_after_load_starts_single_shot_timer(fake_maya):
+    commands, om, api = fake_maya
+    outliner, emitted = make_outliner(commands)
+    outliner._callbacks = make_callbacks(om, outliner, api)
+    outliner._callbacks.start()
+
+    om.fire("kBeforeOpen", scene_ready=False)
+    om.fire("kAfterOpen", scene_ready=False)
+    assert outliner._scene_timer.starts == 1
+    assert outliner._scene_timer.active is True
+    assert emitted == []
+
+    commands.broken_root = False
+    outliner._scene_timer.active = False
+    outliner._flush_scene_update()
+    assert [name for name, _ in emitted] == ["scene_updated", "selection_changed"]
+    assert outliner._retry_count == 0
+    outliner._dispose()
+
+
+def test_retry_works_on_fresh_outliner_without_prior_schedule():
+    commands = FakeCommands(broken_root=True)
+    outliner, emitted = make_outliner(commands)
+    assert outliner._retry_count == 0
+    outliner._flush_scene_update()
+    assert emitted == []
+    assert outliner._scene_timer.active is True
+    assert outliner._retry_count == 1
 
 
 def test_vanished_node_during_flush_retries_instead_of_crashing():

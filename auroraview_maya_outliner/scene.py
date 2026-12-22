@@ -143,7 +143,6 @@ class MayaCallbacks:
     _BEFORE_LOAD_MESSAGES = ("kBeforeNew", "kBeforeOpen", "kBeforeImport", "kBeforeReference")
     _AFTER_LOAD_MESSAGES = ("kAfterNew", "kAfterOpen", "kAfterImport", "kAfterReference")
     _MAX_LOAD_DEPTH = 8
-    _MAX_PENDING_RETRIES = 20
 
     def __init__(self, api, on_selection, on_scene, commands=None, is_scene_ready=None):
         self._api = api
@@ -153,7 +152,6 @@ class MayaCallbacks:
         self._on_scene = on_scene
         self.ids = []
         self._load_depth = 0
-        self._pending_refresh = 0
 
     def _begin_load(self, *_args):
         if self._load_depth < self._MAX_LOAD_DEPTH:
@@ -163,13 +161,8 @@ class MayaCallbacks:
         self._load_depth = max(0, self._load_depth - 1)
         if self._load_depth:
             return
-        ready = self._is_scene_ready() if self._is_scene_ready is not None else _scene_ready(self._cmds)
-        if not ready:
-            self._pending_refresh = max(self._pending_refresh, 1)
-            return
-        # Always schedule one refresh when the load completes, even if no
-        # intermediate DG/DAG callback asked for one.
-        self._pending_refresh = 0
+        # Always schedule one refresh when the load completes, even if the DAG
+        # is transiently invalid; the deferred update bounds its own retries.
         self._on_scene()
 
     def _safe_on_scene(self, *args):
@@ -177,10 +170,7 @@ class MayaCallbacks:
         # querying it there can crash Maya, so defer a bounded refresh.
         ready = self._is_scene_ready() if self._is_scene_ready is not None else _scene_ready(self._cmds)
         if self._load_depth or not ready:
-            if self._pending_refresh < self._MAX_PENDING_RETRIES:
-                self._pending_refresh += 1
             return
-        self._pending_refresh = 0
         self._on_scene(*args)
 
     def start(self):
