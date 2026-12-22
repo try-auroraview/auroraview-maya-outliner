@@ -5,6 +5,7 @@ from functools import wraps
 from types import SimpleNamespace
 from uuid import uuid4
 
+from . import scene as scene_module
 from .config import get_frontend_url, get_index_html_path, is_production
 from .scene import MayaCallbacks, SceneAPI
 
@@ -28,6 +29,7 @@ class MayaOutliner:
     """Own the Qt dialog, bridge and Maya callbacks on Maya's UI thread."""
 
     _instances = {}
+    _MAX_REFRESH_RETRIES = 20
 
     def __init__(self, singleton_key="maya-outliner", context_menu=False, dockable=False, *, api=None):
         self._singleton_key = singleton_key
@@ -41,6 +43,7 @@ class MayaOutliner:
         self._callbacks = None
         self._cleanup_pending = None
         self._closing = False
+        self._retry_count = 0
         self.api = api if api is not None else SceneAPI(on_change=self._schedule_scene_update)
 
     def run(self, url=None, use_local=False, tools=None):
@@ -105,8 +108,17 @@ class MayaOutliner:
         self._scene_timer = QTimer(self.dialog)
         self._scene_timer.setSingleShot(True)
         self._scene_timer.setInterval(50)
-        self._scene_timer.timeout.connect(self.send_scene_update)
-        self._callbacks = MayaCallbacks(om, self.send_selection_changed, self._schedule_scene_update)
+        self._scene_timer.timeout.connect(self._flush_scene_update)
+        is_scene_ready = getattr(self.api, "is_scene_ready", None)
+        commands = getattr(self.api, "_cmds", None)
+        try:
+            self._callbacks = MayaCallbacks(
+                om, self.send_selection_changed, self._schedule_scene_update,
+                commands, is_scene_ready,
+            )
+        except TypeError:
+            # Host test stubs may implement the original three-argument contract.
+            self._callbacks = MayaCallbacks(om, self.send_selection_changed, self._schedule_scene_update)
         self._callbacks.start()
         try:
             if index:
@@ -174,21 +186,44 @@ class MayaOutliner:
         return {"ok": True, "width": self.dialog.width(), "height": self.dialog.height()}
 
     def _schedule_scene_update(self, *_args):
+        self._retry_count = 0
+        if not self._closing and self._scene_timer and not self._scene_timer.isActive():
+            self._scene_timer.start()
+
+    def _flush_scene_update(self):
+        self.send_scene_update()
+
+    def _retry_scene_update(self):
+        if self._retry_count >= self._MAX_REFRESH_RETRIES:
+            return
+        self._retry_count += 1
         if not self._closing and self._scene_timer and not self._scene_timer.isActive():
             self._scene_timer.start()
 
     def send_scene_update(self):
         if self.webview and not self._closing:
-            self.webview.emit("scene_updated", {"nodes": self.api.get_scene_hierarchy()})
+            if not self.api.is_scene_ready():
+                # Maya is still switching scenes; retry a bounded number of ticks.
+                self._retry_scene_update()
+                return
+            try:
+                hierarchy = self.api.get_scene_hierarchy()
+            except scene_module.StaleSceneNodeError:
+                # A node vanished between validation and traversal; retry briefly.
+                self._retry_scene_update()
+                return
+            self._retry_count = 0
+            self.webview.emit("scene_updated", {"nodes": hierarchy})
             self.send_selection_changed()
 
     def send_selection_changed(self, *_args):
-        if self.webview and not self._closing:
+        if self.webview and not self._closing and self.api.is_scene_ready():
             nodes = self.api.get_selection()
             self.webview.emit("selection_changed", {"nodes": nodes, "node": nodes[-1] if nodes else None})
 
     def _dispose(self):
         self._closing = True
+        self._retry_count = 0
         self._frontend_ready = False
         if getattr(self, "_cleanup_pending", None) is None:
             self._cleanup_pending = []
