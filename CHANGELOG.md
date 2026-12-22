@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/try-auroraview/auroraview-maya-outliner/compare/maya-outliner-v0.1.7...maya-outliner-v0.1.8) (2026-12-22)
+
+
+### Bug Fixes
+
+* defer scene updates during Maya file switches ([#59](https://github.com/try-auroraview/auroraview-maya-outliner/issues/59)) ([7f4e7c8](https://github.com/try-auroraview/auroraview-maya-outliner/commit/7f4e7c8fb0d39ad0650702154b9479469fe700a8))
+
 ## [0.1.7](https://github.com/try-auroraview/auroraview-maya-outliner/compare/maya-outliner-v0.1.6...maya-outliner-v0.1.7) (2026-12-20)
 
 
