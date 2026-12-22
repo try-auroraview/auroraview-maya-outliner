@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: loonghao/vx@6948178844826716e636b474ab322dd8dc115578
+      - uses: vx-org/vx@6948178844826716e636b474ab322dd8dc115578
         with:
           version: '0.9.35'
           tools: node@22 uv just
